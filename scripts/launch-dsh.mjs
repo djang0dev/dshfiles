@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ const run = (command, args, options) =>
     })
   })
 
-const processAlive = pid => {
+const pidExists = pid => {
   try {
     process.kill(pid, 0)
     return true
@@ -45,10 +45,32 @@ const processAlive = pid => {
 }
 
 /**
+ * Whether a lock holder is still the launcher that took it. A pid survives a reboot only as a number: macOS hands the
+ * same value to an unrelated process, and treating that as the holder blocks every later launch. The command line is
+ * the proof; an unreadable process table keeps the lock rather than risking a second supervisor.
+ */
+const launchLockHeld = (pid, env) => {
+  if (!Number.isInteger(pid) || !pidExists(pid)) return false
+  const table = spawnSync('ps', ['axeww', '-o', 'pid=,uid=,command='], {
+    env,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (table.error || table.status !== 0) return true
+  for (const raw of table.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(raw)
+    if (match === null || Number(match[1]) !== pid) continue
+    if (Number(match[2]) !== process.getuid()) return false
+    return /\blaunch-dsh\.mjs\b/.test(match[3])
+  }
+  return false
+}
+
+/**
  * Hold an exclusive launch lock without `flock(1)`, which macOS does not ship. A lock left by a process that no longer
  * exists is taken over; a live holder fails fast like `flock -n`.
  */
-const acquireLaunchLock = path => {
+const acquireLaunchLock = (path, env = process.env) => {
   try {
     const descriptor = openSync(path, 'wx', 0o600)
     writeSync(descriptor, `${process.pid}\n`)
@@ -58,9 +80,9 @@ const acquireLaunchLock = path => {
     if (error.code !== 'EEXIST') throw error
   }
   const holder = Number.parseInt(readFileSync(path, 'utf8'), 10)
-  if (Number.isInteger(holder) && processAlive(holder)) throw new Error('DSH is already launching; nothing started')
+  if (launchLockHeld(holder, env)) throw new Error('DSH is already launching; nothing started')
   rmSync(path, { force: true })
-  return acquireLaunchLock(path)
+  return acquireLaunchLock(path, env)
 }
 
 export async function launchDsh(args, config = LauncherConfig.load(), inherited = process.env, log = line => process.stderr.write(`${line}\n`)) {
@@ -81,7 +103,7 @@ export async function launchDsh(args, config = LauncherConfig.load(), inherited 
   }
   const runtime = join(config.dshHome, 'runtime')
   mkdirSync(runtime, { recursive: true, mode: 0o700 })
-  const release = acquireLaunchLock(join(runtime, 'source-launch.lock'))
+  const release = acquireLaunchLock(join(runtime, 'source-launch.lock'), env)
   try {
     return await run(config.nodeBinary, [supervisor], { cwd: config.sourceRoot, env, stdio: 'inherit' })
   } finally {

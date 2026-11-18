@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -58,12 +58,34 @@ test('a live launch lock holder prevents a second supervisor; a dead holder is t
   const f = fixture(t)
   const lock = join(f.env.DSH_HOME, 'runtime/source-launch.lock')
   mkdirSync(dirname(lock), { recursive: true })
-  writeFileSync(lock, `${process.pid}\n`)
-  await assert.rejects(launchDsh([], f.config, f.env), /already launching/)
+  const holderDirectory = join(f.home, 'holder')
+  mkdirSync(holderDirectory)
+  const holderScript = join(holderDirectory, 'launch-dsh.mjs')
+  writeFileSync(holderScript, 'setTimeout(() => {}, 60_000)\n')
+  const holder = spawn(process.execPath, [holderScript], { stdio: 'ignore' })
+  t.after(() => holder.kill())
+  writeFileSync(lock, `${holder.pid}\n`)
+  // The process table the launcher reads to prove the pid still belongs to a launcher rather than a reused number.
+  const holderLine = `${holder.pid} ${process.getuid()} ${process.execPath} ${holderScript}\n`
+  await assert.rejects(launchDsh([], f.config, { ...f.env, FAKE_PS_OUTPUT: holderLine }), /already launching/)
   assert.throws(() => readFileSync(f.output), /ENOENT/)
 
+  holder.kill()
   writeFileSync(lock, `${spawnSync(process.execPath, ['-e', '']).pid}\n`)
   assert.equal(await launchDsh([], f.config, f.env), 0)
+  assert.deepEqual(JSON.parse(readFileSync(f.output, 'utf8')).args, [])
+  assert.equal(existsSync(lock), false)
+})
+
+// 2026-11-18: a reboot left the launcher's pid behind, macOS reused it for appplaceholdersyncd, and every launch
+// refused with "already launching" until the lock file was removed by hand.
+test('a lock whose pid now belongs to an unrelated process is taken over', async t => {
+  const f = fixture(t)
+  const lock = join(f.env.DSH_HOME, 'runtime/source-launch.lock')
+  mkdirSync(dirname(lock), { recursive: true })
+  writeFileSync(lock, `${process.pid}\n`)
+  const unrelated = `${process.pid} ${process.getuid()} /System/Library/CoreServices/appplaceholdersyncd\n`
+  assert.equal(await launchDsh([], f.config, { ...f.env, FAKE_PS_OUTPUT: unrelated }), 0)
   assert.deepEqual(JSON.parse(readFileSync(f.output, 'utf8')).args, [])
   assert.equal(existsSync(lock), false)
 })
