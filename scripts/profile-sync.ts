@@ -12,6 +12,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -44,7 +45,13 @@ import { Preflight } from './dsh-compat/preflight.mjs'
  * atomic.
  */
 
-const repositoryRoot = join(import.meta.dirname, '..')
+// macOS's native realpath lowercases the checkout path (`Projects` -> `projects`).
+// Profile links must use that same spelling: DSH matches linked roots against
+// realpath output, so a case-only mismatch makes every bare `@deepseek-ai/*`
+// import from a linked plugin resolve to its private workspace copy instead of
+// the Host's copy. Identity-bearing modules such as `dsh-scope` then disagree
+// with the Host registry even though both ship the same version.
+const repositoryRoot = realpathSync.native(join(import.meta.dirname, '..'))
 const packagesRoot = join(repositoryRoot, 'plugins/@dshfiles')
 const lockWaitMs = 120_000
 const installTimeoutMs = process.platform === 'win32' ? 600_000 : 180_000
@@ -291,7 +298,12 @@ const resolveLocalSpec = (spec: string): string => {
   const protocol = ['link:', 'file:'].find(prefix => spec.startsWith(prefix))
   if (protocol === undefined) return spec
   const target = spec.slice(protocol.length)
-  return isAbsolute(target) ? spec : `${protocol}${resolve(seedDirectory, target)}`
+  const absolute = isAbsolute(target) ? target : resolve(seedDirectory, target)
+  // Canonicalize seed links too: a profile manifest seeded with `Projects`
+  // keeps DSH from matching the linked root against native-realpath output
+  // (`projects`) on macOS, so the plugin imports its own copy of identity-
+  // bearing packages such as `dsh-scope` instead of the Host's.
+  return `${protocol}${existsSync(absolute) ? realpathSync.native(absolute) : absolute}`
 }
 
 const copyIfMissing = (source: string, target: string): void => {
@@ -388,7 +400,11 @@ const syncSeededProfile = async (): Promise<void> => {
     rmSync(join(profileDirectory, legacyStateFilename), { force: true })
     if (!installNeeded) return
     await installProfile()
-    atomicWrite(statePath, stateText({ ...state, installedManifestHash: nextHash }))
+    // pnpm (through Corepack) may add fields such as `packageManager` while
+    // installing. Record the manifest that actually landed on disk; otherwise
+    // the next sync sees a different hash and runs a redundant install.
+    const installedHash = sha256(readFileSync(manifestPath, 'utf8'))
+    atomicWrite(statePath, stateText({ ...state, installedManifestHash: installedHash }))
   })
 }
 
