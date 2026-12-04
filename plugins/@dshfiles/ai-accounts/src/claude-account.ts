@@ -48,6 +48,8 @@ const oauthSchema = Schema.Struct({
   claudeAiOauth: Schema.Struct({
     accessToken: Schema.String.check(Schema.isMinLength(1)),
     expiresAt: Schema.optional(Schema.Number.check(Schema.isFinite())),
+    refreshToken: Schema.optional(Schema.NullOr(Schema.String)),
+    refreshTokenExpiresAt: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isFinite()))),
     subscriptionType: Schema.optional(Schema.NullOr(Schema.String)),
   }),
 })
@@ -55,8 +57,23 @@ const oauthSchema = Schema.Struct({
 interface ClaudeCredential {
   readonly accessToken: string
   readonly expiresAt: number | undefined
+  /** Whether a refresh token is stored; its value never leaves the file, because only Claude Code may spend it. */
+  readonly hasRefreshToken: boolean
+  readonly refreshExpiresAt: number | undefined
   readonly plan: string | undefined
 }
+
+const accessExpired = (credential: ClaudeCredential, now: number): boolean => credential.expiresAt !== undefined && credential.expiresAt <= now
+
+/**
+ * The access token lasts about eight hours and Claude Code renews it on its next run. An account that sat idle past
+ * that is still signed in while its refresh token stands; only Claude Code may renew it (see the module note).
+ */
+const renewsOnNextRun = (credential: ClaudeCredential, now: number): boolean =>
+  credential.hasRefreshToken && (credential.refreshExpiresAt === undefined || credential.refreshExpiresAt > now)
+
+const IDLE_QUOTA_MESSAGE =
+  'Quota is read again after this account’s next Claude Code turn: its access token lapsed while the account was idle, and Claude Code renews it when it runs.'
 
 const parseCredential = (raw: string): ClaudeCredential | undefined => {
   let json: unknown
@@ -70,6 +87,8 @@ const parseCredential = (raw: string): ClaudeCredential | undefined => {
   return {
     accessToken: parsed.success.claudeAiOauth.accessToken,
     expiresAt: parsed.success.claudeAiOauth.expiresAt,
+    hasRefreshToken: (parsed.success.claudeAiOauth.refreshToken ?? '').length > 0,
+    refreshExpiresAt: parsed.success.claudeAiOauth.refreshTokenExpiresAt ?? undefined,
     plan: parsed.success.claudeAiOauth.subscriptionType ?? undefined,
   }
 }
@@ -139,7 +158,45 @@ const claudeUsageSchema = Schema.Struct({
   seven_day: claudeWindowSchema,
   seven_day_opus: claudeWindowSchema,
   seven_day_sonnet: claudeWindowSchema,
+  // Decoded entry by entry: one malformed limit must not cost the account the others.
+  limits: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
 })
+
+/**
+ * One entry of Claude's `limits` list. Model-scoped weekly caps (Fable) appear only here, as `weekly_scoped` with the
+ * model's display name; `percent` is percent used.
+ */
+const claudeLimitSchema = Schema.Struct({
+  kind: Schema.String,
+  percent: Schema.Number.check(Schema.isFinite()),
+  resets_at: Schema.optional(Schema.NullOr(Schema.String)),
+  scope: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        model: Schema.optional(Schema.NullOr(Schema.Struct({ display_name: Schema.optional(Schema.NullOr(Schema.String)) }))),
+      }),
+    ),
+  ),
+})
+
+const parseResetsAt = (value: string | null | undefined): number | null => {
+  const resetsAt = value === undefined || value === null ? Number.NaN : Date.parse(value)
+  return Number.isNaN(resetsAt) ? null : resetsAt
+}
+
+/** "Weekly Fable" for each model-scoped weekly cap the named windows do not already carry. */
+const scopedWeeklyWindows = (limits: readonly unknown[], known: ReadonlySet<string>): UsageWindow[] => {
+  const windows: UsageWindow[] = []
+  for (const entry of limits) {
+    const limit = AiAccountsSchema.decodeResult(claudeLimitSchema, entry)
+    if (limit._tag !== 'Success' || limit.success.kind !== 'weekly_scoped') continue
+    const model = limit.success.scope?.model?.display_name?.trim() ?? ''
+    const label = `Weekly ${model}`
+    if (model === '' || known.has(label) || windows.some(window => window.label === label)) continue
+    windows.push({ label, percentRemaining: ProviderUsageModel.remainingFromUsed(limit.success.percent), resetsAt: parseResetsAt(limit.success.resets_at) })
+  }
+  return windows
+}
 
 const CLAUDE_WINDOWS = [
   ['five_hour', 'Current session'],
@@ -213,9 +270,9 @@ export class ClaudeAccountModel {
     for (const [key, label] of CLAUDE_WINDOWS) {
       const window = parsed.success[key]
       if (window === undefined || window === null) continue
-      const resetsAt = window.resets_at === undefined || window.resets_at === null ? Number.NaN : Date.parse(window.resets_at)
-      windows.push({ label, percentRemaining: ProviderUsageModel.remainingFromUsed(window.utilization), resetsAt: Number.isNaN(resetsAt) ? null : resetsAt })
+      windows.push({ label, percentRemaining: ProviderUsageModel.remainingFromUsed(window.utilization), resetsAt: parseResetsAt(window.resets_at) })
     }
+    windows.push(...scopedWeeklyWindows(parsed.success.limits ?? [], new Set(windows.map(window => window.label))))
     const card: UsageCard = { status: 'ok', message: null, identity: null, plan: plan ?? null, windows, bankedResets: 0, bankedResetExpiries: [] }
     const block = parsed.success.extra_usage
     if (block === undefined || block === null) return card
@@ -309,7 +366,9 @@ const fetchUsage = async (
   if (login.kind === 'missing')
     return { card: ProviderUsageModel.emptyUsage('unauthenticated', 'Quota needs the Claude Code login; a setup-token cannot read it.') }
   const credential = login.credential
-  if (credential.expiresAt !== undefined && credential.expiresAt <= dependencies.now()) {
+  if (accessExpired(credential, dependencies.now())) {
+    // An idle account is not a rejected sign-in: say when the quota comes back instead of reporting it signed out.
+    if (renewsOnNextRun(credential, dependencies.now())) return { card: ProviderUsageModel.emptyUsage('error', IDLE_QUOTA_MESSAGE) }
     return { card: ProviderUsageModel.emptyUsage('unauthenticated', 'The Claude Code login has expired. Run Claude Code once to refresh it.') }
   }
   try {
@@ -365,7 +424,7 @@ export const createClaudeAccountService = (dependencies: ClaudeAccountServiceDep
       ])
       const hasKey = named.length > 0
       const credential = login.kind === 'signed-in' ? login.credential : undefined
-      const expired = credential?.expiresAt !== undefined && credential.expiresAt <= input.now
+      const expired = credential !== undefined && accessExpired(credential, input.now) && !renewsOnNextRun(credential, input.now)
       const signedOutDetail = login.kind === 'signed-out' ? signedOutMessage(input.configDir) : undefined
       const loginDetail = expired ? 'The Claude Code login has expired. Run Claude Code once on this account to refresh it.' : signedOutDetail
       const detail = hasKey ? undefined : loginDetail

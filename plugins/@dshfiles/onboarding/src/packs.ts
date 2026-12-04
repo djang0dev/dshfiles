@@ -100,9 +100,10 @@ export const PACKS: readonly Pack[] = [
   {
     id: 'github',
     title: 'GitHub & review',
-    summary: 'Open and watch pull requests, review a workspace before landing, and run project automations from GitHub events.',
+    summary:
+      'Open, watch and browse pull requests, read one in the thread it belongs to, review a workspace before landing, and run project automations from GitHub events.',
     core: false,
-    plugins: ['pull-requests', 'diffs-review', 'project-automations'],
+    plugins: ['pull-requests', 'pull-request-viewer', 'diffs-review', 'project-automations'],
     prerequisites: ['repository', 'github'],
     keySettings: [{ label: 'Refresh pull requests when a thread changes', entryId: 'dshfiles-pull-requests', fieldPath: ['refreshOnThreadEvents'] }],
   },
@@ -128,7 +129,7 @@ export const PACKS: readonly Pack[] = [
     id: 'agents',
     title: 'Agents & orchestration',
     summary:
-      'Persistent agents that message each other, questions that wait for you, background jobs, threads on other hosts, and the tools, skills and MCP servers agents use.',
+      'Persistent agents that message each other and wake on events, questions that wait for you, background jobs, threads on other hosts, the tools, skills and MCP servers agents use, and the browser they drive.',
     core: false,
     plugins: [
       'agents',
@@ -140,6 +141,9 @@ export const PACKS: readonly Pack[] = [
       'capabilities-hub',
       'mcp-servers',
       'mcp-endpoint',
+      'browse',
+      'mcp-events',
+      'public-access',
     ],
     prerequisites: ['account'],
     keySettings: [{ label: 'Stop background jobs that outlive their thread', entryId: 'dshfiles-background-jobs', fieldPath: ['stopOutlivedAfterMinutes'] }],

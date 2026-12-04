@@ -6,12 +6,12 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { defineClient, useApi, useSettings } from '@dshfiles/dshx/client'
 import { PaletteActions } from '@dshfiles/command-palette/palette-contract'
-import { Button } from '@dshfiles/plugin-ui/components/ui/button'
 import { FolderPlusIcon, GitBranchIcon } from '@dshfiles/plugin-ui/icons'
 import { PluginQueryProvider, useQuery } from '@dshfiles/plugin-ui/query'
-import { createWorkspacePickerPorts, ProjectFolderPicker, type DirectoryPickerPort, type WorkspacePickerPorts } from './picker/index.js'
-import { useEffect, useState } from 'react'
-import { ProjectAddFlow, type ProjectAddView } from './project-add-flow.js'
+import { createWorkspacePickerPorts, ProjectFolderPicker, type DirectoryPickerPort, type PickerAddAction, type WorkspacePickerPorts } from './picker/index.js'
+import { useState } from 'react'
+import { ProjectAddFlow } from './project-add-flow.js'
+import { ProjectAddFlowHost, type ProjectAddFailure } from './project-add-flow-host.js'
 import { workspaceFolderBrowserApi } from './directory-browser-api.js'
 import { CloneJobsNoticeHost } from './clone-jobs-notice.js'
 import { ProjectCloneDialog } from './project-clone-dialog.js'
@@ -31,7 +31,14 @@ const directoryFlowLabels = { heading: 'Add a project' } satisfies { readonly he
 
 type DirectoryFlowView = 'choose' | 'browse' | 'clone' | 'create' | 'inspect'
 
-const DirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPorts & { readonly initialView?: DirectoryFlowView }): JSX.Element => {
+const DirectoryFlowContent = (
+  props: DirectoryFlowOwnerProps &
+    WorkspacePickerPorts & {
+      readonly initialView?: DirectoryFlowView | undefined
+      readonly failure?: ProjectAddFailure | null
+      readonly onClearFailure?: () => void
+    },
+): JSX.Element => {
   const browserApi = useApi(workspaceFolderBrowserApi)
   const lifecycleApi = useApi(projectLifecycleApi)
   const settings = useSettings(workspaceFolderPickerSettings)
@@ -68,6 +75,25 @@ const DirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPo
     list: (path, signal) => browserApi.list(path === undefined ? {} : { path }, { signal }),
     createDirectory: (path, name) => browserApi.createDirectory({ path, name }),
   }
+  // A folder the Host refused to register reopens in the folder step whichever view picked it (browse, create, clone):
+  // the folder already exists there, so Add project retries the registration instead of creating or cloning again.
+  const inspected = props.failure?.path ?? (view === 'inspect' ? candidate : null)
+  if (inspected !== null) {
+    return (
+      <ProjectFolderSetup
+        api={lifecycleApi}
+        busy={props.busy}
+        error={props.failure?.message ?? null}
+        path={inspected}
+        onAdded={picked}
+        onClose={() => {
+          props.onClearFailure?.()
+          setCandidate(null)
+          setView('browse')
+        }}
+      />
+    )
+  }
   if (view === 'choose') {
     return (
       <ProjectAddChooser
@@ -77,19 +103,6 @@ const DirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPo
         onClose={props.onCancel}
         onCreate={() => openSubView('create', 'choose')}
         open
-      />
-    )
-  }
-  if (view === 'inspect' && candidate !== null) {
-    return (
-      <ProjectFolderSetup
-        api={lifecycleApi}
-        path={candidate}
-        onAdded={picked}
-        onClose={() => {
-          setCandidate(null)
-          setView('browse')
-        }}
       />
     )
   }
@@ -113,24 +126,30 @@ const DirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPo
   }
   // Creating a project and cloning were hidden behind a "New ▾" button (productivity pass Q5, T5.5): both are direct
   // buttons, and each says whether it creates a project or adds a folder that already exists.
-  const addActions = tools.isSuccess ? (
-    <div className="dshx:flex dshx:shrink-0 dshx:items-center dshx:gap-1">
-      <Button className="dshx:shrink-0" disabled={props.busy || !tools.data.jj} type="button" variant="outline" onClick={() => openSubView('create', 'browse')}>
-        <FolderPlusIcon aria-hidden />
-        Create project…
-      </Button>
-      <Button className="dshx:shrink-0" disabled={props.busy || !tools.data.git} type="button" variant="outline" onClick={() => openSubView('clone', 'browse')}>
-        <GitBranchIcon aria-hidden />
-        Clone repository…
-      </Button>
-    </div>
-  ) : null
+  const addActions: readonly PickerAddAction[] = tools.isSuccess
+    ? [
+        {
+          id: 'create',
+          label: 'Create project…',
+          icon: <FolderPlusIcon aria-hidden />,
+          disabled: props.busy || !tools.data.jj,
+          onSelect: () => openSubView('create', 'browse'),
+        },
+        {
+          id: 'clone',
+          label: 'Clone repository…',
+          icon: <GitBranchIcon aria-hidden />,
+          disabled: props.busy || !tools.data.git,
+          onSelect: () => openSubView('clone', 'browse'),
+        },
+      ]
+    : []
   return (
     <ProjectFolderPicker
       {...directoryFlowLabels}
       directoryPicker={directoryPicker}
       disabled={props.busy}
-      headerActions={addActions}
+      addActions={addActions}
       mode="directories"
       showNativePicker={pickerCapabilities.data?.nativePicker === true}
       pathStyle={pickerCapabilities.data?.pathStyle}
@@ -154,37 +173,17 @@ const DirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPo
   )
 }
 
-/**
- * The same flow in its own dialog, for surfaces that do not own a native directory-flow hole (the thread list's project
- * picker, ⌘K): ProjectAddFlow.open('browse' | 'create' | 'clone'). Every path registers the project on the Host
- * (project_register / project_create / project_clone), so picking only closes the dialog.
- */
-const ProjectAddFlowHost = (props: WorkspacePickerPorts): JSX.Element | null => {
-  const [open, setOpen] = useState(false)
-  useEffect(
-    () =>
-      ProjectAddFlow.handle((view: ProjectAddView) => {
-        ProjectAddFlow.request(view)
-        setOpen(false)
-        // A fresh mount reads the requested view.
-        queueMicrotask(() => setOpen(true))
-      }),
-    [],
-  )
-  if (!open) return null
-  const close = (): void => setOpen(false)
-  return (
-    <PluginQueryProvider>
-      <DirectoryFlowContent {...props} initialView={ProjectAddFlow.take()} open busy={false} onPicked={close} onCancel={close} onError={() => undefined} />
-    </PluginQueryProvider>
-  )
+/** The native hole's flow opens on the view a surface asked for (ProjectAddFlow.request), else on the chooser. */
+const RequestedDirectoryFlowContent = (props: DirectoryFlowOwnerProps & WorkspacePickerPorts): JSX.Element => {
+  const [initialView] = useState(() => ProjectAddFlow.take())
+  return <DirectoryFlowContent {...props} initialView={initialView} />
 }
 
 const DirectoryFlow = (props: DirectoryFlowOwnerProps & WorkspacePickerPorts): JSX.Element | null => {
   if (!props.open) return null
   return (
     <PluginQueryProvider>
-      <DirectoryFlowContent {...props} />
+      <RequestedDirectoryFlowContent {...props} />
     </PluginQueryProvider>
   )
 }
@@ -203,9 +202,9 @@ export default defineClient({
         { id: 'new-project', label: 'Create project…', view: 'create', aliases: ['New project', 'Add project', 'Initialize repository', 'New repository'] },
         {
           id: 'add-folder',
-          label: 'Add folder…',
+          label: 'Add project…',
           view: 'browse',
-          aliases: ['Add existing folder', 'Add folder as project', 'Open folder', 'Add workspace', 'Register project'],
+          aliases: ['Add folder', 'Add existing folder', 'Add folder as project', 'Open folder', 'Add workspace', 'Register project'],
         },
         { id: 'clone-repository', label: 'Clone repository…', view: 'clone', aliases: ['git clone', 'Clone project'] },
       ] as const)
@@ -232,7 +231,7 @@ export default defineClient({
     ctx.slots.inject('shell.overlay', () =>
       ctx.slots.register(
         { name: 'shell.overlay', id: 'dshfiles-workspace-folder-picker-project-add', order: 119 },
-        decorate(() => <ProjectAddFlowHost {...ports} />),
+        decorate(() => <ProjectAddFlowHost registerWorkspace={ports.registerWorkspace} renderFlow={flow => <DirectoryFlowContent {...ports} {...flow} />} />),
       ),
     )
     ctx.slots.inject('settings.section', () =>

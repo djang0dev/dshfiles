@@ -36,16 +36,20 @@
     "plugins/@dshfiles/opencode-compat/tests/fixtures/**",
     // Command-line tools the context-compaction README documents (`node scripts/replay-*.mjs`), not imported modules.
     "plugins/@dshfiles/context-compaction/scripts/replay-*.mjs",
+    // The manual half of the vibe-acp spike (`node scripts/vibe-acp-spike.mjs`), which drives the real binary: the CI
+    // half is the fake in src/vibe-acp.fixture.ts.
+    "plugins/@dshfiles/ai-accounts/scripts/vibe-acp-spike.mjs",
     "plugins/@dshfiles/thread-sidebar/src/restart-controller.ts",
     // Vendored upstream test helper (src/native/testing/generation.ts) kept for byte-parity
     // with the pinned package; `native-fork-diff` reports it missing if it is deleted.
     "plugins/@dshfiles/session-persistence-jsonl/src/native/testing/**",
     "tooling/dshx/packages/dshx/bench/**",
     "tooling/antislop/effect/tests/oxlint/**",
-    // Hand-run helpers and a hand-written boot fixture, loaded by path rather than imported: the pull-requests
-    // Host import check (its README), the Strobe bench seeder (bench/strobe/README.md) and the failing-client
-    // bundle the client-boot-failure journey loads.
+    // Hand-run helpers and a hand-written boot fixture, loaded by path rather than imported: the pull-requests and
+    // pull-request-viewer Host import checks (their READMEs), the Strobe bench seeder (bench/strobe/README.md) and the
+    // failing-client bundle the client-boot-failure journey loads.
     "plugins/@dshfiles/pull-requests/scripts/host-import-check.mjs",
+    "plugins/@dshfiles/pull-request-viewer/scripts/host-import-check.mjs",
     "tooling/dshx/bench/**",
     "tooling/dshx/e2e/fixtures/failing-client/**",
   ],

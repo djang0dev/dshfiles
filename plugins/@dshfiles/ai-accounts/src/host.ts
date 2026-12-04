@@ -81,6 +81,7 @@ import { ExtraUsageGuardModel } from './extra-usage-guard.js'
 import { RequestAccountRouting } from './request-account-routing.js'
 import { randomUUID } from 'node:crypto'
 import { CodexCredentialStore } from './codex-credential.js'
+import { CodexModelCatalog } from './codex-model-catalog.js'
 import { createQuotaContinuationService } from './quota-continuation.js'
 import { QuotaAttention } from './quota-attention-promise.js'
 import { ProviderProfileModel, EffortPinnedAdapter } from './provider-profile.js'
@@ -93,14 +94,19 @@ import {
   CODEX_KIND,
   MISTRAL_KIND,
   OPENCODE_KIND,
+  VIBE_KIND,
   ProviderRoutes,
+  type CodexRoute,
   type DiscoveringRoute,
   type Route,
 } from './provider-routes.js'
 import { AntigravityAcpSessions } from './antigravity-acp.js'
 import { ANTIGRAVITY_CLI_TOKEN, AntigravityAccountModel } from './antigravity-account.js'
 import { createAntigravityProvider } from './antigravity-provider.js'
-import { AntigravityProcesses, AntigravityProcessesPromiseModel, type AntigravityProcessesPromise } from './antigravity-processes.js'
+import { VIBE_CLI_TOKEN, VibeCliSessions } from './vibe-cli.js'
+import { createVibeAcpProvider, createVibeProvider } from './vibe-provider.js'
+import { VibeAcpSessions, vibeBuiltinAuthorizer } from './vibe-acp.js'
+import { CliProcesses, CliProcessesPromiseModel, type CliProcessesPromise } from './cli-processes.js'
 
 /**
  * Per-account Codex and OpenCode Go provider instances for DeepSeek Harness.
@@ -140,7 +146,7 @@ const startAccountsHost = (input: {
   readonly usageHistory: { readonly collectNow: () => Promise<number> }
   readonly pricing: PricingCatalogPromise
   readonly modelCatalogs: ModelCatalogsPromise
-  readonly antigravity: AntigravityProcessesPromise
+  readonly antigravity: CliProcessesPromise
   readonly onRelease: (release: () => void) => void
 }): AccountsHostActivation => {
   const { ctx, readSettings, store, onRelease } = input
@@ -354,15 +360,57 @@ const startAccountsHost = (input: {
   })
   onRelease(() => void antigravityCli.dispose())
   const antigravityUpstream = createAntigravityProvider(antigravityCli)
+  // Mistral's Vibe allowance is reachable only by the CLI itself, so a Vibe account runs `vibe` with its signed-in
+  // VIBE_HOME instead of sending HTTP: `vibe-acp` holds one process per conversation and bridges DSH's tools, or the
+  // headless `vibe` runs once per step without them (see vibe-acp.ts and vibe-cli.ts).
+  const vibeHome = (provider: string) => {
+    const route = routes.get(provider)
+    return route?.kind === VIBE_KIND ? route.home : ''
+  }
+  const vibeCli = new VibeCliSessions({ home: vibeHome })
+  onRelease(() => vibeCli.dispose())
+  const vibeCliUpstream = createVibeProvider({ upstream: mistralUpstream, sessions: vibeCli })
+  const vibeAcp = new VibeAcpSessions({
+    processes: input.antigravity,
+    home: vibeHome,
+    settings: () => readSettings().vibe,
+    authorizeBuiltin: vibeBuiltinAuthorizer({
+      session: sessionId => {
+        const agent = ctx.agents.get(SessionId(sessionId))
+        if (agent === undefined) return undefined
+        const policy = ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
+        return {
+          fileMode: policy?.mode,
+          writableRoots: policy === undefined ? [] : [policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])],
+          ask: async ask => {
+            const approval = ctx.get('approval')
+            return (
+              approval !== undefined && (await approval.request({ agent, toolName: ask.toolName, reason: ask.reason, signal: ask.signal })) === 'allowed-once'
+            )
+          },
+        }
+      },
+    }),
+  })
+  onRelease(() => void vibeAcp.dispose())
+  const vibeAcpUpstream = createVibeAcpProvider({ upstream: mistralUpstream, sessions: vibeAcp })
   const githubCopilotUpstream = githubCopilotProvider()
   const declaredRetryAfter = new DeclaredRetryAfter()
   /** Codex accounts a quota failure sent to Luna Reserve ahead of their usage card, until this time. */
   const lunaReserveHolds = new Map<string, number>()
   const lunaReserveHeld = (id: string, now: number): boolean => (lunaReserveHolds.get(id) ?? 0) > now
   const catalogState = input.modelCatalogs
+  /** The largest window per model each Codex account's backend disclosed at its last successful discovery. */
+  const maxContextWindows = new Map<string, ReadonlyMap<string, number>>()
+  const maxContextWindowsFor = (instanceId: string): ReadonlyMap<string, number> => maxContextWindows.get(instanceId) ?? new Map()
+  runtime.maxContextWindows = maxContextWindowsFor
+  onRelease(() => {
+    if (runtime.maxContextWindows === maxContextWindowsFor) delete runtime.maxContextWindows
+  })
   const sameDiscoveringRoute = (candidate: Route | undefined, expected: DiscoveringRoute): boolean => {
     if (candidate === undefined || !candidate.enabled) return false
     if (expected.kind === ANTIGRAVITY_KIND) return candidate.kind === ANTIGRAVITY_KIND && candidate.home === expected.home
+    if (expected.kind === CODEX_KIND) return candidate.kind === CODEX_KIND && candidate.layout.effectiveHomePath === expected.layout.effectiveHomePath
     if (expected.kind === COMMANDCODE_KIND) {
       return (
         candidate.kind === COMMANDCODE_KIND &&
@@ -381,7 +429,7 @@ const startAccountsHost = (input: {
   }
   // Each keyed provider is built with its own base and key variable, so two
   // Command Code accounts can point at different deployments.
-  const keyedUpstream = (route: Exclude<DiscoveringRoute, { readonly kind: typeof ANTIGRAVITY_KIND }>) =>
+  const keyedUpstream = (route: Exclude<DiscoveringRoute, { readonly kind: typeof ANTIGRAVITY_KIND | typeof CODEX_KIND }>) =>
     route.kind === COMMANDCODE_KIND
       ? createCommandCodeProvider({
           baseUrl: route.apiBaseUrl,
@@ -418,6 +466,11 @@ const startAccountsHost = (input: {
       ]),
     )
 
+    const overrides = new Map(
+      sourceFile.accounts.map(account => [ProviderRoutes.normalizeInstanceId(account.instanceId, account.kind), account.contextWindowOverrides] as const),
+    )
+    const overridesFor = (id: string) => overrides.get(id)
+
     const upstreamFor = (id: string, route: Route) => {
       if (route.kind === CODEX_KIND) {
         return withLunaReserve({
@@ -429,6 +482,7 @@ const startAccountsHost = (input: {
         })
       }
       if (route.kind === CLAUDE_KIND) return ClaudeAccountModel.usesCliTransport(route) ? claudeCliUpstream : claudeUpstream
+      if (route.kind === VIBE_KIND) return route.bridge === 'acp' ? vibeAcpUpstream : vibeCliUpstream
       if (route.kind === GITHUB_COPILOT_KIND) return githubCopilotUpstream
       if (route.kind === ANTIGRAVITY_KIND) return antigravityUpstream
       return keyedUpstream(route)
@@ -446,6 +500,12 @@ const startAccountsHost = (input: {
           ...settings.get(id),
           additionalModelIds: settings.get(id)?.additionalModelIds ?? [],
           discoveredModels: catalogState.discovered(id) ?? [],
+          // The Codex backend is the authority over pi-ai's static windows.
+          discoveryRefinesCatalog: route.kind === CODEX_KIND,
+          // Window overrides are not curation: they apply while the account inherits its provider's model settings.
+          // The editor reads the provider default, so it builds without them.
+          contextWindowOverrides: forEditing ? undefined : overridesFor(id),
+          maxContextWindows: maxContextWindowsFor(id),
         }),
       ]),
     )
@@ -457,7 +517,7 @@ const startAccountsHost = (input: {
   profiles = buildProfiles(routes, initialFile)
   runtime.longCacheMinutes = (provider, model) => {
     const route = routes.get(provider)
-    if (route === undefined || (route.kind === CLAUDE_KIND && ClaudeAccountModel.usesCliTransport(route))) return null
+    if (route === undefined || route.kind === VIBE_KIND || (route.kind === CLAUDE_KIND && ClaudeAccountModel.usesCliTransport(route))) return null
     const candidate = profiles
       .get(provider)
       ?.piProvider?.getModels()
@@ -581,6 +641,7 @@ const startAccountsHost = (input: {
         if (route.kind === CODEX_KIND) return undefined
         if (route.kind === GITHUB_COPILOT_KIND) return undefined
         if (route.kind === ANTIGRAVITY_KIND) return ANTIGRAVITY_CLI_TOKEN
+        if (route.kind === VIBE_KIND) return VIBE_CLI_TOKEN
         if (route.kind === CLAUDE_KIND) {
           if (ClaudeAccountModel.usesCliTransport(route)) return CLAUDE_CLI_TOKEN
           try {
@@ -684,22 +745,57 @@ const startAccountsHost = (input: {
     const models = profile?.piProvider?.getModels() ?? []
     const nativeIds = profile === undefined ? new Set<string>() : ProviderProfileModel.nativeModelIdsForProfile(profile)
     const discoveredIds = new Set((catalogState.discovered(instanceId) ?? []).map(discovered => discovered.id))
+    const maxima = maxContextWindowsFor(instanceId)
     return Promise.all(
-      models.map(async model => ({
-        ...(await catalogAdapter.resolveModel(instanceId, model.id)),
-        accountAdditional: !nativeIds.has(model.id) && !discoveredIds.has(model.id),
-      })),
+      models.map(async model => {
+        const max = maxima.get(model.id)
+        return {
+          ...(await catalogAdapter.resolveModel(instanceId, model.id)),
+          accountAdditional: !nativeIds.has(model.id) && !discoveredIds.has(model.id),
+          defaultContextWindow: model.contextWindow,
+          ...(max !== undefined && { maxContextWindow: max }),
+        }
+      }),
     )
   }
 
   const discoversModels = (route: Route): route is DiscoveringRoute =>
-    route.kind === COMMANDCODE_KIND || route.kind === OPENCODE_KIND || route.kind === MISTRAL_KIND || route.kind === ANTIGRAVITY_KIND
+    route.kind === COMMANDCODE_KIND ||
+    route.kind === OPENCODE_KIND ||
+    route.kind === MISTRAL_KIND ||
+    route.kind === ANTIGRAVITY_KIND ||
+    route.kind === CODEX_KIND
+  /** The plan's listed models from the Codex backend, with the login a request would use (refreshed when stale). */
+  const discoverCodexModels = async (id: string, route: CodexRoute, signal: AbortSignal) => {
+    try {
+      const credential = await CodexModelCatalog.credential({
+        store: CodexCredentialStore.forLayout(route.layout),
+        refresh: (current, refreshSignal) => {
+          const oauth = codexUpstream.auth.oauth
+          if (oauth === undefined) throw new LlmError('This pi-ai build cannot refresh a Codex login. Sign in again from AI Accounts.', 'MISSING_CREDENTIAL')
+          return oauth.refresh(current, refreshSignal)
+        },
+        signal,
+      })
+      const entries = await CodexModelCatalog.fetch({ ...credential, signal })
+      maxContextWindows.set(id, new Map(entries.flatMap(entry => (entry.maxContextWindow === undefined ? [] : [[entry.id, entry.maxContextWindow] as const]))))
+      return entries.map(CodexModelCatalog.toDiscovered)
+    } catch (cause) {
+      if (!signal.aborted) {
+        ctx.logger.warn(
+          `ai-accounts: Codex model discovery failed for ${id}; keeping the previous model list. ${cause instanceof Error ? cause.message : ''} Open AI Accounts › Models to retry, or sign in again if the login expired.`,
+        )
+      }
+      throw cause
+    }
+  }
   let adapterRegistration: AdapterRegistrationHandle | undefined
   let directoryRegistration: DirectoryRegistrationHandle | undefined
   const modelDiscoveries = new Map<string, { readonly route: DiscoveringRoute; readonly dispose: () => void }>()
 
   const registerKeyedDiscovery = (id: string, route: DiscoveringRoute): void => {
     const dispose = llm.registerModelDiscovery(`ai-accounts.${route.kind}.${id}`, async (request, signal) => {
+      if (route.kind === CODEX_KIND) return discoverCodexModels(id, route, signal ?? new AbortController().signal)
       if (route.kind === ANTIGRAVITY_KIND) {
         const description = await describeAntigravity(route.home)
         if (!description.signedIn) throw new LlmError(description.detail, 'MISSING_CREDENTIAL')
@@ -771,6 +867,9 @@ const startAccountsHost = (input: {
     const announced = JSON.stringify([sourceFile, candidates, enabled.map(([id]) => catalogState.discovered(id) ?? null)])
     const unchanged = announced === announcedRoutes
     announcedRoutes = announced
+    // The adapter names each provider from `profiles` while the registry swaps its routes, so the new profiles must be in
+    // place first: built afterwards, an account shown after start was named by its instance id until the next refresh.
+    profiles = buildProfiles(nextRoutes, sourceFile)
     if (adapterRegistration === undefined) {
       if (providers.length > 0) adapterRegistration = llm.registerAdapter(providers, adapter)
     } else if (!unchanged) {
@@ -789,6 +888,7 @@ const startAccountsHost = (input: {
       modelDiscoveries.delete(id)
     }
     catalogState.retain(({ instanceId, route }) => sameDiscoveringRoute(nextRoutes.get(instanceId), route))
+    for (const instanceId of maxContextWindows.keys()) if (nextRoutes.get(instanceId)?.kind !== CODEX_KIND) maxContextWindows.delete(instanceId)
     for (const [id, route] of enabled) {
       if (!discoversModels(route) || modelDiscoveries.has(id)) continue
       registerKeyedDiscovery(id, route)
@@ -800,6 +900,9 @@ const startAccountsHost = (input: {
     pool.setDistribution(nextConfig.distribution)
     config = nextConfig
     routes = nextRoutes
+    vibeAcp.retainAccounts(
+      new Map([...nextRoutes].flatMap(([id, route]) => (route.kind === VIBE_KIND && route.enabled && route.bridge === 'acp' ? [[id, route.home]] : []))),
+    )
     profiles = buildProfiles(nextRoutes, sourceFile)
     reasoningDefaults.clear()
     for (const [id, pins] of buildReasoningDefaults()) reasoningDefaults.set(id, pins)
@@ -884,7 +987,7 @@ const AccountsHostLive = Layer.effectDiscard(
     const usage = UsageSnapshotPromiseModel.facade(yield* UsageSnapshot, services)
     const usageHistory = UsageHistoryPromiseModel.facade(yield* UsageHistorySchedule, services)
     const modelCatalogs = ModelCatalogsPromiseModel.facade(yield* ModelCatalogs, services)
-    const antigravity = AntigravityProcessesPromiseModel.facade(yield* AntigravityProcesses, services)
+    const antigravity = CliProcessesPromiseModel.facade(yield* CliProcesses, services)
     const pricingService = yield* PricingCatalog
     const pricing = PricingCatalogPromiseModel.facade(pricingService, services)
     // The imperative Host reads preferences synchronously; this mirror follows every committed change.
@@ -942,7 +1045,18 @@ const AccountPoolLive = Layer.unwrap(
 
 export default DshxPlugin.make({
   name: 'llm-ai-accounts',
-  inject: ['llm', 'connection', 'webServer', 'storageDomain', 'sessionController', 'workspaceRegistry', 'credentials', 'agents', 'sessionProjections'],
+  inject: [
+    'llm',
+    'subprocess',
+    'connection',
+    'webServer',
+    'storageDomain',
+    'sessionController',
+    'workspaceRegistry',
+    'credentials',
+    'agents',
+    'sessionProjections',
+  ],
   settings: [aiAccountsSettings],
   layer: Layer.merge(AccountsHostLive, QuotaAttention.layer.pipe(Layer.provide(HostApis.layer))).pipe(
     Layer.provideMerge(
@@ -952,7 +1066,7 @@ export default DshxPlugin.make({
         UsageHistoryPromiseModel.layer,
         PricingCatalog.scheduled().pipe(Layer.provideMerge(PricingCatalog.layer({ path: DEFAULT_PRICING_PATH }))),
         ModelCatalogs.layer,
-        AntigravityProcesses.hostLayer,
+        CliProcesses.hostLayer,
       ).pipe(
         Layer.provideMerge(AccountPoolLive),
         Layer.provideMerge(

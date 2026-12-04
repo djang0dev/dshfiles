@@ -1,11 +1,10 @@
 /**
- * Built-in gallery themes: one per Claude Code `theme-examples` scene, the four scenes painted for both kinds of window
- * paired into one theme (light and dark). Each scheme paints its scene behind the conversation under the scene's glass;
+ * Built-in gallery themes. Each scheme paints its scene behind the conversation under the scene's glass;
  * its colours are the generated palette retuned to the glass tint's hue and an accent picked for the scene, so text keeps
  * WCAG AA. A scene painted for one kind of window only shows in that scheme; the other keeps the generated palette.
  */
 import { NEUTRAL_STEP_NAMES, PaletteMath, type Scheme } from './palette.ts'
-import { SceneCatalog, type SceneInfo } from './scene-catalog.ts'
+import { KOI_POND_SCENE, SceneCatalog, type SceneInfo } from './scene-catalog.ts'
 import type { SchemeTheme, ThemeDefinition } from './theme-definition.ts'
 
 interface GalleryEntry {
@@ -13,27 +12,32 @@ interface GalleryEntry {
   readonly label: string
   readonly light?: string
   readonly dark?: string
-  /** Accent hue, picked from the scene's own colours. */
+  /**
+   * Accent hue, picked from the scene's own colours where one stays clear of the status hues (red, amber, green), else a
+   * blue or violet that sits with the scene: the accent draws focus rings, links and selection, so an accent that matches
+   * a status reads as an error, a warning or done.
+   */
   readonly accentHue: number
 }
 
 const ENTRIES: readonly GalleryEntry[] = [
   { id: 'honu-lagoon', label: 'Honu Lagoon', light: 'honu-lagoon', accentHue: 215 },
-  { id: 'koi-mosaic', label: 'Koi Mosaic', light: 'koi-mosaic', accentHue: 160 },
-  { id: 'halftone', label: 'Halftone', light: 'halftone-dawn', dark: 'halftone-dusk', accentHue: 35 },
+  { id: 'koi-mosaic', label: 'Koi Mosaic', light: 'koi-mosaic', accentHue: 220 },
+  { id: KOI_POND_SCENE, label: 'Koi Pond', light: KOI_POND_SCENE, dark: KOI_POND_SCENE, accentHue: 207 },
+  { id: 'halftone', label: 'Halftone', light: 'halftone-dawn', dark: 'halftone-dusk', accentHue: 259 },
   { id: 'plotter-tide', label: 'Plotter Tide', light: 'plotter-tide', dark: 'plotter-tide-night', accentHue: 240 },
-  { id: 'dither-dunes', label: 'Dither Dunes', light: 'dither-dunes', dark: 'dither-dunes-night', accentHue: 35 },
-  { id: 'paper-garden', label: 'Paper Garden', light: 'paper-garden', dark: 'paper-garden-kraft', accentHue: 25 },
+  { id: 'dither-dunes', label: 'Dither Dunes', light: 'dither-dunes', dark: 'dither-dunes-night', accentHue: 230 },
+  { id: 'paper-garden', label: 'Paper Garden', light: 'paper-garden', dark: 'paper-garden-kraft', accentHue: 225 },
   { id: 'night-reef', label: 'Night Reef', dark: 'night-reef', accentHue: 190 },
-  { id: 'snow-pines', label: 'Snow Pines', dark: 'snow-pines', accentHue: 165 },
+  { id: 'snow-pines', label: 'Snow Pines', dark: 'snow-pines', accentHue: 240 },
   { id: 'braille-stars', label: 'Braille Stars', dark: 'braille-stars', accentHue: 255 },
   { id: 'teletext-clouds', label: 'Block Clouds', dark: 'teletext-clouds', accentHue: 250 },
-  { id: 'vector-range', label: 'Vector Range', dark: 'vector-range', accentHue: 75 },
-  { id: 'departure-board', label: 'Departure Board', dark: 'departure-board', accentHue: 70 },
+  { id: 'vector-range', label: 'Vector Range', dark: 'vector-range', accentHue: 200 },
+  { id: 'departure-board', label: 'Departure Board', dark: 'departure-board', accentHue: 200 },
   { id: 'blueprint', label: 'Blueprint', dark: 'blueprint', accentHue: 230 },
   { id: 'deep-water', label: 'Deep Water', dark: 'deep-water', accentHue: 200 },
-  { id: 'aurora', label: 'Aurora', dark: 'aurora', accentHue: 160 },
-  { id: 'ember', label: 'Ember', dark: 'ember', accentHue: 35 },
+  { id: 'aurora', label: 'Aurora', dark: 'aurora', accentHue: 295 },
+  { id: 'ember', label: 'Ember', dark: 'ember', accentHue: 230 },
 ]
 
 const ROLE_OF_STEP = {
@@ -83,9 +87,9 @@ function schemeOf(scene: SceneInfo, accentHue: number, scheme: Scheme): SchemeTh
 function build(entry: GalleryEntry): ThemeDefinition {
   const light = entry.light === undefined ? undefined : SceneCatalog.find(entry.light)
   const dark = entry.dark === undefined ? undefined : SceneCatalog.find(entry.dark)
-  const blurbs = [light, dark].filter(scene => scene !== undefined).map(scene => scene.blurb)
+  const blurbs = new Set([light, dark].filter(scene => scene !== undefined).map(scene => scene.blurb))
   const kinds = light !== undefined && dark !== undefined ? 'light and dark' : light !== undefined ? 'light windows' : 'dark windows'
-  let definition: ThemeDefinition = { id: entry.id, label: entry.label, description: `${blurbs.join(' ')} Made for ${kinds}.`.slice(0, 200) }
+  let definition: ThemeDefinition = { id: entry.id, label: entry.label, description: `${[...blurbs].join(' ')} Made for ${kinds}.`.slice(0, 200) }
   if (light !== undefined) definition = { ...definition, light: schemeOf(light, entry.accentHue, 'light') }
   if (dark !== undefined) definition = { ...definition, dark: schemeOf(dark, entry.accentHue, 'dark') }
   return definition

@@ -26,6 +26,8 @@ function ToggleGroup({
   VariantProps<typeof toggleVariants> & {
     spacing?: number
   }) {
+  // One object per change of its fields: an inline literal re-rendered every item on each render of the group.
+  const context = React.useMemo(() => ({ variant, size, spacing }), [variant, size, spacing])
   return (
     <ToggleGroupPrimitive.Root
       data-slot="toggle-group"
@@ -40,7 +42,7 @@ function ToggleGroup({
       )}
       {...props}
     >
-      <ToggleGroupContext.Provider value={{ variant, size, spacing }}>{children}</ToggleGroupContext.Provider>
+      <ToggleGroupContext.Provider value={context}>{children}</ToggleGroupContext.Provider>
     </ToggleGroupPrimitive.Root>
   )
 }
@@ -65,7 +67,8 @@ function ToggleGroupItem({
           variant: context.variant || variant,
           size: context.size || size,
         }),
-        'dshx:w-auto dshx:min-w-0 dshx:shrink-0 dshx:px-3 dshx:focus:z-10 dshx:focus-visible:z-10',
+        // On a coarse pointer an item is at least 44px wide (unslop R11): its hit area cannot reach past a neighbour.
+        'dshx:w-auto dshx:min-w-0 dshx:shrink-0 dshx:px-3 dshx:pointer-coarse:min-w-11 dshx:focus:z-10 dshx:focus-visible:z-10',
         'dshx:data-[spacing=0]:rounded-none dshx:data-[spacing=0]:shadow-none dshx:data-[spacing=0]:first:rounded-l-md dshx:data-[spacing=0]:last:rounded-r-md dshx:data-[spacing=0]:data-[variant=outline]:border-l-0 dshx:data-[spacing=0]:data-[variant=outline]:first:border-l',
         className,
       )}

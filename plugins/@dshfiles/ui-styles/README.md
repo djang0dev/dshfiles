@@ -4,6 +4,8 @@
 
 ![The Dracula preset's night sky behind a conversation](docs/screenshots/dracula-night-sky.png)
 
+![The Koi Pond gallery theme in dark](docs/screenshots/gallery-koi-pond.png)
+
 ![The Koi Mosaic gallery theme in light](docs/screenshots/gallery-koi-mosaic.png)
 
 ![The Night Reef gallery theme in dark](docs/screenshots/gallery-night-reef.png)
@@ -41,6 +43,16 @@ plugin's classes), and the owner of the theme.
   animations only: `url()`, `@import` and braces in a layer are refused, so a theme never loads anything, and
   `prefers-reduced-motion` stops its animations. Any grey, accent or contrast override drops the pins and the backdrop
   in favour of the generated palette.
+- **Identity palette.** The six colours a user picks for a project, a Backlog tag or an agent come from the active
+  theme: a choice stores a slot (0–5), the kit `PalettePicker` paints the slots, and the theme CSS writes each
+  scheme's slots over `--dshx-project-balanced-<n>` and `--dshx-project-cool-<n>` (light guarded so it never shows in
+  dark), so every project tone, `ProjectMark` and tag chip follows the theme. A theme gives `palette` (six
+  `#rrggbb`, each meant to hold 4.5:1 on `bg`, `panel` and `raised`; `contrastWarnings` reports one that does not) and
+  `paletteNames` per scheme; Dracula and Alucard ship the spec's cyan, green, orange, purple, pink and yellow. A theme
+  without a palette (every gallery theme) derives six from its syntax, accent and info colours, away from its status
+  hues, lightness fitted to text contrast (`plugin-ui/src/theme/identity-derivation.ts`). The client publishes the slot
+  names on `<html>` (`data-dshx-palette-names`) for the swatch names. The default theme and the generated presets
+  write nothing, so the `oklch` slots in `plugin-ui/src/styles.css` stay exact; clearing the theme removes both.
 - **Gallery themes.** Sixteen built-in themes paint the twenty animated scenes of Claude Code's `theme-examples`
   plugin (Honu Lagoon, Koi Mosaic, Night Reef, Snow Pines, Aurora, Blueprint…; the four drawn for both kinds of window
   are paired into one light-and-dark theme). The scene code is vendored unchanged under `src/vendor/theme-examples`
@@ -50,6 +62,13 @@ plugin's classes), and the owner of the theme.
   only shows in the scheme it is drawn for; the colours are the generated palette retuned to the scene (WCAG AA).
   `theme_set { customTheme: "night-reef" }` picks one; `theme_get` lists them in `galleryThemes`. A saved theme can
   paint a scene too (`backdrop.scene`).
+- **Koi Pond.** Enter `koi-pond` in **Settings › General › Appearance › Custom theme**, or use
+  `theme_set { customTheme: "koi-pond" }`. This distinct light-and-dark theme ports the Natural look from
+  [koipond](https://github.com/Himanshu-Sangshetti/koipond): the original procedural fish and water, without pointer or
+  scroll interactions. The renderer starts only when shown and runs on a worker, capped at 30 fps. It holds its frame
+  outside the focused conversation and uses the project's still image at 0 fps, with reduced motion, or without
+  accelerated WebGL2. Clear the custom theme to return to the preset. The port keeps the upstream
+  [MIT license and provenance](src/vendor/koipond/NOTICE.md).
 - **Scenes on a canvas.** An animated SVG (as an image or inline) makes Chrome re-style, re-paint and re-rasterise the
   whole viewport-sized picture on every display frame, on the CPU. So the client compiles each scene once
   (`src/scene-canvas/compile.ts`): it mounts the SVG hidden, samples every CSS animation from the computed style (so

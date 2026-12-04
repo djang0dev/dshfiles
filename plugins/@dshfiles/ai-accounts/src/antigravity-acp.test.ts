@@ -3,14 +3,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeContext, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model } from '@earendil-works/pi-ai'
 import { recordSpans } from '@dshfiles/dshx/tracing'
+import { decodeJson } from '@dshfiles/dshx/json'
 import { layer as nodeChildProcessSpawnerLayer } from '@effect/platform-node/NodeChildProcessSpawner'
 import { Context, Effect, Layer, Scope } from 'effect'
+import * as Schema from 'effect/Schema'
 import { afterEach, expect, it, vi } from 'vitest'
-import { AntigravityProcesses, AntigravityProcessesPromiseModel } from './antigravity-processes.js'
+import { CliProcesses, CliProcessesPromiseModel } from './cli-processes.js'
 import { AccountsPlatformLive } from './platform-layer.js'
 import { AntigravityAcpSessions } from './antigravity-acp.js'
 import { AntigravityAccountModel } from './antigravity-account.js'
 import { createAntigravityProvider } from './antigravity-provider.js'
+import { ProviderProfileModel } from './provider-profile.js'
+
+const launchReportSchema = Schema.Struct({ argv: Schema.Array(Schema.String), home: Schema.String, key: Schema.NullOr(Schema.String) })
 
 /**
  * Stands in for `agy acp`: an ACP server over stdio that starts the MCP server `session/new` names, offers two models
@@ -105,6 +110,22 @@ createInterface({ input: process.stdin }).on('line', async line => {
   if (message.method === 'session/prompt') {
     const sessionId = message.params.sessionId
     const text = message.params.prompt.map(block => block.text ?? '').join('')
+    if (text.includes('multi-usage')) {
+      update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1048576 })
+      update(sessionId, { sessionUpdate: 'usage_update', used: 40000, size: 1048576 })
+      update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_u1', name: 'mcp_dsh_' + tools[0].name, rawInput: { value: 'ping' }, status: 'in_progress' })
+      const answer = await rpc('tools/call', { name: tools[0].name, arguments: { value: 'ping' } })
+      update(sessionId, { sessionUpdate: 'usage_update', used: 45000, size: 1048576 })
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'used ' + answer.result.content.map(block => block.text).join('') } })
+      return reply({ stopReason: 'end_turn', usage: { inputTokens: 800000, outputTokens: 2000, cachedReadTokens: 1500000, cachedWriteTokens: 0 } })
+    }
+    if (text.includes('stale-usage')) {
+      update(sessionId, { sessionUpdate: 'usage_update', used: 40000, size: 1048576 })
+      update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_s1', name: 'mcp_dsh_' + tools[0].name, rawInput: { value: 'ping' }, status: 'in_progress' })
+      const answer = await rpc('tools/call', { name: tools[0].name, arguments: { value: 'ping' } })
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'used ' + answer.result.content.map(block => block.text).join('') } })
+      return reply({ stopReason: 'end_turn', usage: { inputTokens: 800000, outputTokens: 2000, cachedReadTokens: 1500000, cachedWriteTokens: 0 } })
+    }
     if (text.includes('call')) {
       update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_1', name: 'mcp_dsh_' + tools[0].name, rawInput: { value: 'ping', toolSummary: 'Echo ping' }, status: 'in_progress' })
       update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call_1', name: 'mcp_dsh_' + tools[0].name, status: 'pending' })
@@ -138,9 +159,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
 /** The production service on Effect's Node spawner, as the transport drives it through its Promise facade. */
 const processesScope = Scope.makeUnsafe()
 const processesContext = Effect.runSync(
-  Layer.buildWithScope(AntigravityProcesses.layer.pipe(Layer.provide(nodeChildProcessSpawnerLayer), Layer.provide(AccountsPlatformLive)), processesScope),
+  Layer.buildWithScope(CliProcesses.layer.pipe(Layer.provide(nodeChildProcessSpawnerLayer), Layer.provide(AccountsPlatformLive)), processesScope),
 )
-const processes = AntigravityProcessesPromiseModel.facade(Context.get(processesContext, AntigravityProcesses), processesContext)
+const processes = CliProcessesPromiseModel.facade(Context.get(processesContext, CliProcesses), processesContext)
 
 const directories: string[] = []
 const sessions: AntigravityAcpSessions[] = []
@@ -276,7 +297,7 @@ it("runs agy with DSH's agent in a private Gemini folder, the account HOME and n
       }),
     )
     expect(textOf(reply)).toMatch(/: hi$/)
-    const launch = JSON.parse(readFileSync(report, 'utf8'))
+    const launch = decodeJson(launchReportSchema, readFileSync(report, 'utf8'))
     const geminiDir = String(launch.argv[2])
     expect(launch).toEqual({
       argv: ['acp', '--gemini-dir', geminiDir, '--agent', 'dsh', '--process-per-session', '--dangerously-skip-permissions', '--disable-telemetry'],
@@ -391,6 +412,102 @@ it('fails a step whose plan is spent as a quota failure instead of waiting on ag
   expect(cli.processCount).toBe(0)
 })
 
+it('names each account model with the name agy gives it, not its id', () => {
+  const { cli } = setup()
+  const profile = ProviderProfileModel.buildProfile({
+    upstream: createAntigravityProvider(cli),
+    provider: 'antigravity-work',
+    displayName: 'Antigravity Work',
+    additionalModelIds: ['gemini-unnamed'],
+    discoveredModels: [{ id: 'gemini-fast', name: 'Gemini Fast' }],
+  })
+  const names = Object.fromEntries((profile.piProvider?.getModels() ?? []).map(model => [model.id, model.name]))
+  expect(names).toEqual({ 'gemini-fast': 'antigravity-work/Gemini Fast', 'gemini-unnamed': 'antigravity-work/gemini-unnamed' })
+})
+
+it('reports per-step usage_update instead of cumulative prompt usage across tool-call steps', async () => {
+  const { cli, model } = setup()
+  const messages: Message[] = [{ role: 'user', content: 'multi-usage test', timestamp: 1 }]
+  const context = () => normalizeContext({ systemPrompt: 'You are inside DSH.', tools: [tool as never], messages })
+  const options = { sessionId: 'session-usage' }
+
+  const first = await finished(cli.stream(model('gemini-fast'), context(), options))
+  expect(first.stopReason).toBe('toolUse')
+  expect(first.usage.input).toBe(40_000)
+  expect(first.usage.totalTokens).toBe(40_000)
+
+  messages.push(first, {
+    role: 'toolResult',
+    toolCallId: 'call_u1',
+    toolName: 'echo_tool',
+    content: [{ type: 'text', text: 'pong' }],
+    isError: false,
+    timestamp: 2,
+  })
+  const second = await finished(cli.stream(model('gemini-fast'), context(), options))
+  expect(second.stopReason).toBe('stop')
+  expect(textOf(second)).toBe('used pong')
+  expect(second.usage.input).toBe(45_000)
+  expect(second.usage.cacheRead).toBe(0)
+  expect(second.usage.totalTokens).toBe(45_000)
+})
+
+it('keeps the last per-step usage when the final step of a tool-call prompt gets no usage_update', async () => {
+  const { cli, model } = setup()
+  const messages: Message[] = [{ role: 'user', content: 'stale-usage test', timestamp: 1 }]
+  const context = () => normalizeContext({ systemPrompt: 'You are inside DSH.', tools: [tool as never], messages })
+  const options = { sessionId: 'session-stale-usage' }
+
+  const first = await finished(cli.stream(model('gemini-fast'), context(), options))
+  expect(first.stopReason).toBe('toolUse')
+  expect(first.usage.input).toBe(40_000)
+
+  messages.push(first, {
+    role: 'toolResult',
+    toolCallId: 'call_s1',
+    toolName: 'echo_tool',
+    content: [{ type: 'text', text: 'pong' }],
+    isError: false,
+    timestamp: 2,
+  })
+  const second = await finished(cli.stream(model('gemini-fast'), context(), options))
+  expect(second.stopReason).toBe('stop')
+  expect(textOf(second)).toBe('used pong')
+  expect(second.usage.input).toBe(40_000)
+  expect(second.usage.cacheRead).toBe(0)
+  expect(second.usage.totalTokens).toBe(40_000)
+})
+
+it('caps a large replayed transcript below the agy prompt limit so the trailing instruction is never truncated', async () => {
+  const { cli, model } = setup()
+  const hugeMiddle = 'x'.repeat(240_000)
+  const messages: Message[] = [
+    { role: 'user', content: 'HEAD_INTENT_MARKER', timestamp: 1 },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: `${hugeMiddle}TAIL_CONTEXT_MARKER` }],
+      api: 'antigravity-acp',
+      provider: 'antigravity',
+      model: 'gemini-fast',
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: 'stop',
+      timestamp: 2,
+    },
+    { role: 'user', content: 'COMPACTION_INSTRUCTION_MARKER', timestamp: 3 },
+  ]
+  const reply = await finished(
+    cli.stream(model('gemini-fast'), normalizeContext({ systemPrompt: 'DSH.', messages }), {
+      sessionId: 'session-replay-cap',
+    }),
+  )
+  const echoed = textOf(reply)
+  expect(Buffer.byteLength(echoed, 'utf8')).toBeLessThanOrEqual(161_000)
+  expect(echoed).toContain('HEAD_INTENT_MARKER')
+  expect(echoed).toContain('TAIL_CONTEXT_MARKER')
+  expect(echoed).toContain('bytes omitted to fit Antigravity CLI prompt limit')
+  expect(echoed).toContain('COMPACTION_INSTRUCTION_MARKER')
+})
+
 it('reads live five-hour and weekly quota windows from agy /usage and attaches the account plan', async () => {
   const executable = fakeAgy()
   const card = await AntigravityAccountModel.readUsage({
@@ -482,3 +599,30 @@ it('reports a login that /usage finds signed out as unauthenticated, and forgets
   })
   AntigravityAccountModel.forget(home)
 })
+
+it('fails a step whose agy exits before answering, instead of leaving the stream waiting forever', async () => {
+  const crashing = fakeAgy('#!/usr/bin/env node\nprocess.stderr.write("boom: worker crashed\\n")\nprocess.exit(3)\n')
+  const cli = new AntigravityAcpSessions({ processes, home: () => '/synthetic/agy-home', executable: crashing })
+  sessions.push(cli)
+  const provider = createAntigravityProvider(cli)
+  await expect(
+    finished(
+      cli.stream(provider.describeModel('gemini-fast'), normalizeContext({ systemPrompt: 'DSH.', messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }), {
+        sessionId: 'crash',
+      }),
+    ),
+  ).rejects.toThrow(/agy exited with 3: boom: worker crashed/u)
+}, 15_000)
+
+it('names the install command when agy is missing, instead of waiting for a process that never started', async () => {
+  const cli = new AntigravityAcpSessions({ processes, home: () => '/synthetic/agy-home', executable: '/synthetic/missing/agy' })
+  sessions.push(cli)
+  const provider = createAntigravityProvider(cli)
+  await expect(
+    finished(
+      cli.stream(provider.describeModel('gemini-fast'), normalizeContext({ systemPrompt: 'DSH.', messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }), {
+        sessionId: 'missing',
+      }),
+    ),
+  ).rejects.toThrow(/Antigravity CLI \(agy\) is not installed on the Host/u)
+}, 15_000)
